@@ -1,14 +1,53 @@
+# Project media and render work
 projects/
 tests/tmp/
-node_modules/
 work/
 out/
+
+# Dependencies and local environments
+node_modules/
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Python
 __pycache__/
 *.pyc
+.pytest_cache/
+
+# Media sources (keep only the tracked library assets below)
 *.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
 *.wav
 *.m4a
-*.log
+*.flac
+*.ass
+*.srt
+*.vtt
 !beds/*.wav
 !sfx/*.wav
 !beds/*.mp3
+
+# Local/editor/tooling clutter
+tmp/
+temp/
+.cache/
+coverage/
+.vscode/
+.idea/
+.opencode/
+*.log
+*.tmp
+*.bak
+*.tgz
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local brand/reference artwork not needed by the editor runtime
+/mascot_concept_4_likeness.png

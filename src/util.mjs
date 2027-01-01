@@ -64,6 +64,9 @@ export async function probe(file) {
     hasVideo: Boolean(video),
     hasAudio: Boolean(audio),
     videoCodec: video?.codec_name ?? null,
+    audioCodec: audio?.codec_name ?? null,
+    audioSampleRate: audio?.sample_rate ? Number(audio.sample_rate) : null,
+    audioChannels: audio?.channels ? Number(audio.channels) : null,
   };
 }
 

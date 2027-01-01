@@ -2,10 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   editedDuration,
+  extraDuration,
+  extrasAfter,
+  extrasBefore,
+  extrasOf,
+  mainToOutput,
   masterToEdited,
   projectPaths,
   resolveMember,
+  resolveProjectFile,
   sortedCuts,
+  totalDuration,
 } from "./project.mjs";
 import { ffmpeg, fmtTime, fwd, probe, round } from "./util.mjs";
 
@@ -40,7 +47,9 @@ export function latestOutput(dir) {
 
 export async function buildReview(dir, project, videoFile = null) {
   const { out } = projectPaths(dir);
-  const video = videoFile ?? latestOutput(dir) ?? resolveMember(dir, project.master.video);
+  const video = videoFile
+    ? resolveProjectFile(dir, videoFile)
+    : latestOutput(dir) ?? resolveMember(dir, project.master.video);
   const info = await probe(video);
   const sheet = path.join(out, "contact.jpg");
   try {
@@ -55,11 +64,35 @@ export async function buildReview(dir, project, videoFile = null) {
     if (fs.existsSync(file)) transcript = JSON.parse(fs.readFileSync(file, "utf8"));
   }
 
+  const before = extrasBefore(project);
+  const hookExtras = extrasOf(project, "hook");
+  const outroExtras = extrasOf(project, "outro");
+  const mainDuration = editedDuration(project);
+
   const lines = [];
   if (transcript) {
+    let hookRow = 0;
+    for (const extra of hookExtras) {
+      const from = Number(extra.from ?? 0);
+      const to = from + extraDuration(extra);
+      const words = (transcript.segments ?? [])
+        .flatMap((segment) => segment.words ?? [])
+        .filter((word) => (word.start + word.end) / 2 >= from && (word.start + word.end) / 2 < to)
+        .map((word) => String(word.word).trim())
+        .filter(Boolean);
+      lines.push(
+        `<tr><td>${fmtTime(hookRow)}</td><td>${round(extraDuration(extra), 2)}s</td><td>${escapeHtml(
+          `[hook] ${words.join(" ")}`,
+        )}</td></tr>`,
+      );
+      hookRow += extraDuration(extra);
+    }
     for (const segment of transcript.segments ?? []) {
-      const start = masterToEdited(project, segment.start);
-      const end = masterToEdited(project, segment.end);
+      const rawStart = masterToEdited(project, segment.start);
+      const rawEnd = masterToEdited(project, segment.end);
+      if (rawEnd <= rawStart + 0.02) continue;
+      const start = before + rawStart;
+      const end = before + rawEnd;
       const text = escapeHtml(segment.text);
       lines.push(
         `<tr><td>${fmtTime(start)}</td><td>${round(end - start, 2)}s</td><td>${text}</td></tr>`,
@@ -70,17 +103,33 @@ export async function buildReview(dir, project, videoFile = null) {
   const cuts = sortedCuts(project)
     .map(
       (c) =>
-        `<tr><td>${c.id}</td><td>${fmtTime(masterToEdited(project, c.start))}</td><td>${round(
+        `<tr><td>${c.id}</td><td>${fmtTime(before + masterToEdited(project, c.start))}</td><td>${round(
           c.end - c.start,
           2,
         )}s</td><td>${escapeHtml(c.label)}</td></tr>`,
     )
     .join("");
 
+  const extras = [
+    ...hookExtras.map((extra) => ({ ...extra, kind: "hook" })),
+    ...outroExtras.map((extra) => ({ ...extra, kind: "outro" })),
+  ]
+    .map((extra, index) => {
+      const at =
+        extra.kind === "hook"
+          ? hookExtras.slice(0, index).reduce((sum, item) => sum + extraDuration(item), 0)
+          : before + mainDuration + outroExtras.slice(0, index - hookExtras.length).reduce((sum, item) => sum + extraDuration(item), 0);
+      return `<tr><td>${extra.id ?? `e${index + 1}`}</td><td>${extra.kind}</td><td>${fmtTime(at)}</td><td>${round(
+        extraDuration(extra),
+        2,
+      )}s</td><td>${escapeHtml(extra.src ? path.basename(extra.src) : `master ${extra.from}-${extra.to}`)}</td></tr>`;
+    })
+    .join("");
+
   const broll = project.broll
     .map(
       (b) =>
-        `<tr><td>${b.id}</td><td>${fmtTime(masterToEdited(project, b.start))}</td><td>${round(
+        `<tr><td>${b.id}</td><td>${fmtTime(before + masterToEdited(project, b.start))}</td><td>${round(
           b.end - b.start,
           2,
         )}s</td><td>${escapeHtml(path.basename(b.src))}</td></tr>`,
@@ -90,7 +139,7 @@ export async function buildReview(dir, project, videoFile = null) {
   const overlays = project.overlays
     .map(
       (o) =>
-        `<tr><td>${o.id}</td><td>${o.kind}</td><td>${fmtTime(masterToEdited(project, o.at))}</td><td>${
+        `<tr><td>${o.id}</td><td>${o.kind}</td><td>${fmtTime(before + masterToEdited(project, o.at))}</td><td>${
           o.dur
         }s</td><td>${escapeHtml(o.kind === "text" ? o.text : path.basename(o.src ?? ""))}</td></tr>`,
     )
@@ -127,6 +176,9 @@ export async function buildReview(dir, project, videoFile = null) {
   <h1>${escapeHtml(project.name)}</h1>
   <span class="pill">${project.format.w}x${project.format.h} @ ${project.format.fps}fps</span>
   <span class="pill">edited ${fmtTime(editedDuration(project))}</span>
+  ${before > 0 ? `<span class="pill">hook ${round(before, 2)}s</span>` : ""}
+  ${extrasAfter(project) > 0 ? `<span class="pill">outro ${round(extrasAfter(project), 2)}s</span>` : ""}
+  <span class="pill">total ${fmtTime(totalDuration(project))}</span>
   <span class="pill">${path.basename(video)}</span>
 </header>
 <div class="wrap">
@@ -148,8 +200,13 @@ export async function buildReview(dir, project, videoFile = null) {
         <span><b>${project.broll.length}</b> b-roll</span>
         <span><b>${project.overlays.length}</b> overlays</span>
         <span><b>${project.captions.enabled ? "on" : "off"}</b> captions</span>
+        <span><b>${totalDuration(project).toFixed(1)}s</b> expected</span>
         <span><b>${info.duration.toFixed(1)}s</b> render</span>
       </div>
+    </section>
+    <section>
+      <h2>Extras (hook / outro)</h2>
+      <table><thead><tr><th>ID</th><th>Kind</th><th>At</th><th>Len</th><th>Source</th></tr></thead><tbody>${extras || "<tr><td colspan=5>None.</td></tr>"}</tbody></table>
     </section>
     <section>
       <h2>Cuts</h2>

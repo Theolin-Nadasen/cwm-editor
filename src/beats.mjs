@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { editedToMaster, masterToEdited } from "./project.mjs";
+import { editedToMaster, mainToOutput, masterToEdited, outputToMain } from "./project.mjs";
 import { run } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -19,7 +19,7 @@ export function snapOverlays(project, beats, window = 0.3) {
   let snapped = 0;
   for (const overlay of project.overlays) {
     if (!SNAP_KINDS.has(overlay.kind)) continue;
-    const edited = masterToEdited(project, overlay.at);
+    const edited = mainToOutput(project, masterToEdited(project, overlay.at));
     let best = null;
     let distance = Infinity;
     for (const beat of beats) {
@@ -30,7 +30,7 @@ export function snapOverlays(project, beats, window = 0.3) {
       }
     }
     if (best !== null && distance <= window) {
-      overlay.at = editedToMaster(project, best);
+      overlay.at = editedToMaster(project, outputToMain(project, best));
       snapped += 1;
     }
   }

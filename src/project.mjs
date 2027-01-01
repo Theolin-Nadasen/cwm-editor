@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { clamp } from "./util.mjs";
+import { clamp, round } from "./util.mjs";
 
 export const DEFAULT_FORMAT = { w: 1920, h: 1080, fps: 30, fit: "cover" };
 export const HISTORY_LIMIT = 25;
@@ -43,6 +43,54 @@ export function resolveMember(dir, rel) {
   const first = String(rel).split(/[\\/]/)[0];
   if (ASSET_DIRS.has(first)) return path.join(REPO_ROOT, rel);
   return path.join(dir, rel);
+}
+
+// Source paths may be project-relative, repo assets, or from the current
+// directory. Prefer whichever actually exists.
+export function resolveSource(dir, src) {
+  if (!src) return src;
+  if (path.isAbsolute(src)) return src;
+  const member = resolveMember(dir, src);
+  if (fs.existsSync(member)) return member;
+  const cwdAbs = path.resolve(src);
+  if (fs.existsSync(cwdAbs)) return cwdAbs;
+  return member;
+}
+
+// Resolves a file argument the way a user means it: an absolute path, a path
+// from the current directory (projects/foo/out/x.mp4), or project-relative
+// (out/x.mp4). Never double-prefixes the project directory.
+export function resolveProjectFile(dir, file) {
+  if (!file) return null;
+  const root = path.resolve(dir);
+  const raw = String(file);
+  if (path.isAbsolute(raw)) return path.resolve(raw);
+
+  const cwdAbs = path.resolve(raw);
+  const relFromRoot = path.relative(root, cwdAbs);
+  if (relFromRoot && !relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot)) {
+    return cwdAbs;
+  }
+
+  const norm = raw.replace(/\\/g, "/").replace(/^\.\//, "");
+  const base = path.basename(root);
+  const candidates = [path.join(root, raw)];
+
+  // projects/<name>/out/x.mp4 or <name>/out/x.mp4 given relative to a parent
+  for (const marker of [`projects/${base}/`, `${base}/`]) {
+    const index = norm.indexOf(marker);
+    if (index >= 0) {
+      const rest = norm.slice(index + marker.length);
+      candidates.push(path.join(root, rest));
+    }
+  }
+  candidates.push(resolveMember(root, raw));
+  candidates.push(cwdAbs);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return path.resolve(candidate);
+  }
+  return path.resolve(candidates[0]);
 }
 
 // Assets inside the repo are stored repo-relative so the project is portable.
@@ -99,6 +147,50 @@ export function editedDuration(project) {
     removed += Math.max(0, Math.min(cut.end, total) - Math.max(cut.start, 0));
   }
   return Math.max(0, total - removed);
+}
+
+// Extras live on the output timeline around the main cut: hooks before it,
+// outro clips after it. Overlays, cuts and B-roll still use the main timeline
+// internally; user-facing times include the hook offset.
+export function extraDuration(extra) {
+  if (!extra) return 0;
+  if (Number.isFinite(Number(extra.duration))) return Math.max(0, Number(extra.duration));
+  if (Number.isFinite(Number(extra.from)) && Number.isFinite(Number(extra.to))) {
+    return Math.max(0, Number(extra.to) - Number(extra.from));
+  }
+  return 0;
+}
+
+export function extrasOf(project, kind) {
+  return (project.extras ?? []).filter((extra) => (extra.kind ?? "hook") === kind);
+}
+
+export function extrasBefore(project) {
+  return extrasOf(project, "hook").reduce((sum, extra) => sum + extraDuration(extra), 0);
+}
+
+export function extrasAfter(project) {
+  return extrasOf(project, "outro").reduce((sum, extra) => sum + extraDuration(extra), 0);
+}
+
+export function totalDuration(project) {
+  return extrasBefore(project) + editedDuration(project) + extrasAfter(project);
+}
+
+// Main edited time (0 = first frame after cuts) <-> output timeline (0 = hook start).
+export function mainToOutput(project, t) {
+  return extrasBefore(project) + t;
+}
+
+export function outputToMain(project, t) {
+  return t - extrasBefore(project);
+}
+
+export function mainEditableWindow(project) {
+  return {
+    start: extrasBefore(project),
+    end: extrasBefore(project) + editedDuration(project),
+  };
 }
 
 // Master-time ranges that survive the cuts, in order.
@@ -162,6 +254,10 @@ export function initProject({ name, source, format = DEFAULT_FORMAT, duration, h
     cuts: [],
     broll: [],
     overlays: [],
+    extras: [],
+    overlaySounds: true,
+    glossary: [],
+    captionSkips: [],
     audio: {
       music: null,
       musicGainDb: -10,
@@ -181,17 +277,24 @@ export function initProject({ name, source, format = DEFAULT_FORMAT, duration, h
 }
 
 export function projectSummary(project) {
+  const before = extrasBefore(project);
+  const after = extrasAfter(project);
   return {
     name: project.name,
     format: `${project.format.w}x${project.format.h} @ ${project.format.fps}fps`,
     fit: project.format.fit ?? "cover",
     masterDuration: project.master.duration,
     editedDuration: editedDuration(project),
+    hookDuration: round(before),
+    outroDuration: round(after),
+    totalDuration: round(totalDuration(project)),
     cuts: project.cuts.length,
     broll: project.broll.length,
     overlays: project.overlays.length,
     captions: project.captions.enabled,
+    captionsTheme: project.theme ?? "neon",
     music: project.audio.music ?? null,
+    overlaySounds: project.overlaySounds !== false,
     transcript: project.transcript ?? null,
   };
 }

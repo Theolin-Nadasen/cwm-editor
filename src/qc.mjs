@@ -1,5 +1,10 @@
-import path from "node:path";
-import { editedDuration, resolveMember } from "./project.mjs";
+import {
+  editedDuration,
+  extrasAfter,
+  extrasBefore,
+  resolveProjectFile,
+  totalDuration,
+} from "./project.mjs";
 import { fwd, probe, round, run } from "./util.mjs";
 
 const ff = (args) => run("ffmpeg", ["-hide_banner", "-loglevel", "info", "-y", ...args]);
@@ -30,7 +35,7 @@ function parseLufs(stderr) {
 }
 
 export async function qc(dir, project, file) {
-  const target = resolveMember(dir, file);
+  const target = resolveProjectFile(dir, file);
   const { stderr: blackErr } = await ff([
     "-i", fwd(target), "-vf", "blackdetect=d=0.5:pix_th=0.10", "-an", "-f", "null", "-",
   ]);
@@ -44,20 +49,40 @@ export async function qc(dir, project, file) {
   ]);
 
   const info = await probe(target);
-  const expected = round(editedDuration(project), 2);
+  const mainEdited = round(editedDuration(project), 2);
+  const hook = round(extrasBefore(project), 2);
+  const outro = round(extrasAfter(project), 2);
+  const expected = round(totalDuration(project), 2);
   const report = {
     file: target,
     duration: round(info.duration, 2),
     expected,
     durationOk: Math.abs(info.duration - expected) < 0.6,
+    mainEdited,
+    extras: {
+      hook,
+      outro,
+      inFile: Math.abs(info.duration - expected) < 0.6,
+    },
     lufs: parseLufs(loudErr),
     blackFrames: parseBlack(blackErr),
     silences: parseSilence(silenceErr).filter((s) => s.end - s.start > 0.4),
     size: `${info.width}x${info.height}`,
     fps: round(info.fps ?? 0, 2),
+    audioCodec: info.audioCodec,
+    sampleRate: info.audioSampleRate,
+    sampleRateOk: info.audioSampleRate == null ? true : info.audioSampleRate === 48000,
+    channels: info.audioChannels,
   };
+  if (
+    !report.durationOk &&
+    (hook > 0 || outro > 0) &&
+    Math.abs(info.duration - mainEdited) < 0.6
+  ) {
+    report.note = `File duration matches the main edit (${mainEdited}s) without the ${expected - mainEdited}s of extras. Re-render with extras, or check that you are testing the hooked final.`;
+  }
   report.loudnessOk = report.lufs !== null && Math.abs(report.lufs - (project.audio.targetLufs ?? -14)) < 3;
-  report.ok = report.durationOk && report.blackFrames.length === 0;
+  report.ok = report.durationOk && report.blackFrames.length === 0 && report.sampleRateOk;
 
   return report;
 }

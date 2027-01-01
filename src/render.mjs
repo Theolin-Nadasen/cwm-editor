@@ -3,16 +3,22 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   editedDuration,
+  editedToMaster,
+  extraDuration,
+  extrasBefore,
+  extrasOf,
   keptRanges,
   load,
   masterToEdited,
+  outputToMain,
   projectPaths,
   resolveMember,
+  totalDuration,
 } from "./project.mjs";
-import { buildAss } from "./captions.mjs";
+import { buildAss, buildHookAss } from "./captions.mjs";
 import { resolveSfx } from "./sfx.mjs";
 import { resolveSticker } from "./stickers.mjs";
-import { ffmpeg, filterPath, fwd, pickEncoder, probe, round, run, videoArgs } from "./util.mjs";
+import { ffmpeg, filterPath, fwd, parseTime, pickEncoder, probe, round, run, videoArgs } from "./util.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CARDS_PY = path.join(here, "cards.py");
@@ -157,6 +163,8 @@ async function buildVoice(project, masterPath, info, outFile) {
       "-f", "lavfi",
       "-i", "anullsrc=r=48000:cl=stereo",
       "-t", String(round(duration, 3)),
+      "-ar", "48000",
+      "-ac", "2",
       "-c:a", "pcm_s16le",
       fwd(outFile),
     ]);
@@ -164,7 +172,7 @@ async function buildVoice(project, masterPath, info, outFile) {
   }
 
   const parts = ranges.map(
-    (r, i) => `[0:a]atrim=start=${r.start}:end=${r.end},asetpts=PTS-STARTPTS[a${i}]`,
+    (r, i) => `[0:a]atrim=start=${r.start}:end=${r.end},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo[a${i}]`,
   );
   const labels = ranges.map((_, i) => `[a${i}]`).join("");
   const graph =
@@ -177,9 +185,93 @@ async function buildVoice(project, masterPath, info, outFile) {
     "-filter_complex", graph,
     "-map", ranges.length === 1 ? "[a0]" : "[aout]",
     "-vn",
+    "-ar", "48000",
+    "-ac", "2",
     "-c:a", "pcm_s16le",
     fwd(outFile),
   ]);
+}
+
+async function buildExtraAudio(dir, project, extra, outFile, masterPath, masterInfo) {
+  const source = extra.src ? resolveMember(dir, extra.src) : masterPath;
+  const info = extra.src ? await probe(source) : masterInfo;
+  const duration = extraDuration(extra);
+  if (!info.hasAudio) {
+    await ffmpeg([
+      "-f", "lavfi",
+      "-i", "anullsrc=r=48000:cl=stereo",
+      "-t", String(round(duration, 3)),
+      "-ar", "48000",
+      "-ac", "2",
+      "-c:a", "pcm_s16le",
+      fwd(outFile),
+    ]);
+    return;
+  }
+  const from = Number(extra.from ?? 0);
+  const fade = Math.min(Number(extra.fade ?? 0), duration / 3);
+  const audioFilters = ["aresample=48000,aformat=channel_layouts=stereo"];
+  if (fade > 0.01) {
+    audioFilters.push(
+      `afade=t=in:st=0:d=${round(fade, 2)}`,
+      `afade=t=out:st=${round(Math.max(0, duration - fade), 2)}:d=${round(fade, 2)}`,
+    );
+  }
+  await ffmpeg([
+    "-ss", String(round(from, 3)),
+    "-t", String(round(duration, 3)),
+    "-i", fwd(source),
+    "-vn",
+    "-af", audioFilters.join(","),
+    "-ar", "48000",
+    "-ac", "2",
+    "-c:a", "pcm_s16le",
+    fwd(outFile),
+  ]);
+}
+
+// Builds the voice track for the whole output timeline: hooks first, then the
+// main cut, then outro clips. All parts are 48 kHz stereo PCM.
+async function buildVoiceWithExtras(dir, project, masterPath, info, outFile) {
+  const work = path.dirname(outFile);
+  const hooks = extrasOf(project, "hook");
+  const outros = extrasOf(project, "outro");
+  if (!hooks.length && !outros.length) {
+    await buildVoice(project, masterPath, info, outFile);
+    return [];
+  }
+  const mainFile = path.join(work, "voice-main.wav");
+  await buildVoice(project, masterPath, info, mainFile);
+  const parts = [];
+  const used = [];
+  let i = 0;
+  for (const extra of hooks) {
+    const file = path.join(work, `extra-${extra.id ?? i}.wav`);
+    await buildExtraAudio(dir, project, extra, file, masterPath, info);
+    parts.push(file);
+    used.push({ kind: "hook", id: extra.id, duration: extraDuration(extra) });
+    i += 1;
+  }
+  parts.push(mainFile);
+  for (const extra of outros) {
+    const file = path.join(work, `extra-${extra.id ?? i}.wav`);
+    await buildExtraAudio(dir, project, extra, file, masterPath, info);
+    parts.push(file);
+    used.push({ kind: "outro", id: extra.id, duration: extraDuration(extra) });
+    i += 1;
+  }
+  const args = parts.flatMap((file) => ["-i", fwd(file)]);
+  const labels = parts.map((_, index) => `[${index}:a]`).join("");
+  await ffmpeg([
+    ...args,
+    "-filter_complex", `${labels}concat=n=${parts.length}:v=0:a=1[a]`,
+    "-map", "[a]",
+    "-ar", "48000",
+    "-ac", "2",
+    "-c:a", "pcm_s16le",
+    fwd(outFile),
+  ]);
+  return used;
 }
 
 function editedBroll(project) {
@@ -360,6 +452,182 @@ async function applyZooms(project, dir, videoFile, outFile, size, fps, vargs) {
   fs.writeFileSync(listFile, parts.map((p) => `file '${fwd(p)}'`).join("\n"));
   await ffmpeg(["-f", "concat", "-safe", "0", "-i", fwd(listFile), "-c", "copy", fwd(outFile)]);
   return zooms.length;
+}
+
+async function buildExtraVideo(project, dir, extra, outFile, size, fps, vargs, masterPath, masterInfo, transcript) {
+  const source = extra.src ? resolveMember(dir, extra.src) : masterPath;
+  const info = extra.src ? await probe(source) : masterInfo;
+  if (!info.hasVideo) throw new Error(`Extra ${extra.id ?? extra.kind} has no video stream: ${source}`);
+  const duration = extraDuration(extra);
+  const from = Number(extra.from ?? 0);
+  const fit = effectiveFit(project, info, size);
+  const filters = [`[0:v]fps=${fps},setpts=PTS-STARTPTS[ev]`];
+  filters.push(fitChain("ev", "evfit", size, fit, "ex"));
+  const fade = Math.min(Number(extra.fade ?? 0), duration / 3);
+  let current = "evfit";
+  if (fade > 0.01) {
+    filters.push(
+      `[evfit]fade=t=in:st=0:d=${round(fade, 2)},` +
+        `fade=t=out:st=${round(Math.max(0, duration - fade), 2)}:d=${round(fade, 2)}[evfade]`,
+    );
+    current = "evfade";
+  }
+  let label = current;
+  if ((extra.kind ?? "hook") === "hook" && !extra.src && transcript && project.captions.enabled) {
+    const hookAss = buildHookAss(project, transcript, size, extra);
+    if (hookAss.words > 0) {
+      const assFile = path.join(projectPaths(dir).work, `hook-${extra.id ?? "clip"}.ass`);
+      fs.mkdirSync(path.dirname(assFile), { recursive: true });
+      fs.writeFileSync(assFile, hookAss.ass);
+      filters.push(`[${current}]subtitles='${filterPath(assFile)}'[evout]`);
+      label = "evout";
+    }
+  }
+  await ffmpeg([
+    "-ss", String(round(from, 3)),
+    "-t", String(round(duration, 3)),
+    "-i", fwd(source),
+    "-filter_complex", filters.join(";"),
+    "-map", `[${label}]`,
+    "-an",
+    ...vargs,
+    "-r", String(fps),
+    fwd(outFile),
+  ]);
+}
+
+async function concatVideoExtras(project, dir, mainVideo, outFile, size, fps, vargs, masterPath, masterInfo, transcript) {
+  const hooks = extrasOf(project, "hook");
+  const outros = extrasOf(project, "outro");
+  if (!hooks.length && !outros.length) return mainVideo;
+  const work = projectPaths(dir).work;
+  const extrasDir = path.join(work, "extras");
+  fs.mkdirSync(extrasDir, { recursive: true });
+  const files = [];
+  let index = 0;
+  for (const extra of hooks) {
+    const file = path.join(extrasDir, `${extra.id ?? `hook-${index}`}.mp4`);
+    await buildExtraVideo(project, dir, extra, file, size, fps, vargs, masterPath, masterInfo, transcript);
+    files.push(file);
+    index += 1;
+  }
+  files.push(mainVideo);
+  for (const extra of outros) {
+    const file = path.join(extrasDir, `${extra.id ?? `outro-${index}`}.mp4`);
+    await buildExtraVideo(project, dir, extra, file, size, fps, vargs, masterPath, masterInfo, transcript);
+    files.push(file);
+    index += 1;
+  }
+  const listFile = path.join(work, "extras-concat.txt");
+  fs.writeFileSync(listFile, files.map((file) => `file '${fwd(file)}'`).join("\n"));
+  await ffmpeg(["-f", "concat", "-safe", "0", "-i", fwd(listFile), "-c", "copy", fwd(outFile)]);
+  return outFile;
+}
+
+// Builds a synthetic project restricted to a main-edited interval [from, to].
+// The master timeline is unchanged; cuts are rewritten as the complement of
+// the kept ranges inside the window, so captions, b-roll, zooms and overlays
+// all work on the shorter timeline without touching the original project.
+function buildWindowProject(project, from, to) {
+  const mainTotal = editedDuration(project);
+  const start = Math.max(0, Math.min(mainTotal, Number(from)));
+  const end = Math.max(start + 0.05, Math.min(mainTotal, Number(to)));
+  const ranges = keptRanges(project);
+  const selected = [];
+  let editedCursor = 0;
+  for (const range of ranges) {
+    const length = range.end - range.start;
+    const rangeStart = editedCursor;
+    const rangeEnd = editedCursor + length;
+    const overlapStart = Math.max(start, rangeStart);
+    const overlapEnd = Math.min(end, rangeEnd);
+    if (overlapEnd - overlapStart > 0.001) {
+      selected.push({
+        start: range.start + (overlapStart - rangeStart),
+        end: range.start + (overlapEnd - rangeStart),
+      });
+    }
+    editedCursor = rangeEnd;
+  }
+  if (!selected.length) throw new Error(`Nothing in range ${from}-${to}s`);
+
+  const windowStart = selected[0].start;
+  const windowEnd = selected[selected.length - 1].end;
+  const cuts = [];
+  let cursor = 0;
+  for (const part of selected) {
+    if (part.start > cursor + 0.001) {
+      cuts.push({
+        id: `w${cuts.length + 1}`,
+        start: round(cursor, 3),
+        end: round(part.start, 3),
+        label: "outside preview range",
+        source: "window",
+      });
+    }
+    cursor = Math.max(cursor, part.end);
+  }
+
+  const working = JSON.parse(JSON.stringify(project));
+  for (const key of Object.keys(working)) if (key.startsWith("__")) delete working[key];
+  const originalName = project.name;
+  working.name = `${originalName}-range`;
+  working.master = { ...working.master, duration: round(windowEnd, 3) };
+  working.cuts = cuts;
+  working.extras = [];
+  const newDuration = editedDuration(working);
+
+  working.overlays = [];
+  for (const overlay of project.overlays ?? []) {
+    const oldStart = masterToEdited(project, overlay.at);
+    const oldEnd = oldStart + Number(overlay.dur ?? 0);
+    if (overlay.kind === "zoom") {
+      if (oldStart >= end - 0.01 || oldEnd <= start + 0.01) continue;
+    } else if (oldEnd <= start || oldStart >= end) {
+      continue;
+    }
+    const overlapStart = Math.max(start, oldStart);
+    const overlapEnd = Math.min(end, oldEnd);
+    if (overlapEnd - overlapStart < 0.02 && overlay.kind !== "zoom") continue;
+    const clone = JSON.parse(JSON.stringify(overlay));
+    const newLocalStart = Math.max(0, Math.min(newDuration - 0.05, overlapStart - start));
+    clone.at = round(editedToMaster(working, newLocalStart), 3);
+    clone.dur = round(Math.max(0.05, Math.min(newDuration - newLocalStart, overlapEnd - overlapStart)), 3);
+    if (overlay.kind === "zoom") clone.dur = round(Math.min(newDuration - newLocalStart, Number(overlay.dur ?? 0.9)), 3);
+    if (clone.spec?.ticks) {
+      clone.spec.ticks = clone.spec.ticks
+        .map((tick) => {
+          const oldTick = masterToEdited(project, tick.atMaster);
+          if (oldTick < start || oldTick > end) return null;
+          return {
+            ...tick,
+            atMaster: round(editedToMaster(working, Math.max(0, oldTick - start)), 3),
+          };
+        })
+        .filter(Boolean);
+    }
+    working.overlays.push(clone);
+  }
+
+  working.broll = (project.broll ?? [])
+    .filter((slot) => slot.end > windowStart && slot.start < windowEnd)
+    .map((slot) => ({
+      ...slot,
+      start: round(Math.max(slot.start, windowStart), 3),
+      end: round(Math.min(slot.end, windowEnd), 3),
+    }))
+    .filter((slot) => slot.end - slot.start > 0.05);
+
+  working.audio = {
+    ...working.audio,
+    sfx: (project.audio.sfx ?? []).filter(
+      (entry) =>
+        entry.at >= windowStart &&
+        entry.at < windowEnd &&
+        !cuts.some((cut) => entry.at >= cut.start && entry.at < cut.end),
+    ),
+  };
+  return { project: working, start, end, duration: end - start };
 }
 
 async function makeChat(dir, overlay, size) {
@@ -706,31 +974,33 @@ async function burnCaptions(project, dir, videoFile, outFile, size, vargs) {
   return { lines, words, theme };
 }
 
-async function mixSfx(project, dir, voiceFile, outFile) {
+async function mixSfx(project, dir, voiceFile, outFile, { offset = 0 } = {}) {
   const defaults = {
     toast: "ding", bubble: "pop", sticker: "pop", chat: "pop",
     keycap: "click", command: "pop", stamp: "boom", stat: "pop",
     chapter: "whoosh", notification: "ding", checklist: "pop", progress: "pop",
   };
   const events = [];
-  for (const overlay of project.overlays) {
-    const sound = overlay.sound ?? defaults[overlay.kind];
-    if (!sound || sound === "none") continue;
-    const at = masterToEdited(project, overlay.at);
-    if (at < 0 || at > editedDuration(project)) continue;
-    if (overlay.kind === "chat") {
-      (overlay.messages ?? []).forEach((_, i) => {
-        events.push({ sound, atEdited: at + i * 0.28 });
-      });
-    } else {
-      events.push({ sound, atEdited: at });
+  if (project.overlaySounds !== false) {
+    for (const overlay of project.overlays) {
+      const sound = overlay.sound ?? defaults[overlay.kind];
+      if (!sound || sound === "none") continue;
+      const at = masterToEdited(project, overlay.at);
+      if (at < 0 || at > editedDuration(project)) continue;
+      if (overlay.kind === "chat") {
+        (overlay.messages ?? []).forEach((_, i) => {
+          events.push({ sound, atEdited: offset + at + i * 0.28 });
+        });
+      } else {
+        events.push({ sound, atEdited: offset + at });
+      }
     }
   }
 
   for (const entry of project.audio.sfx ?? []) {
     events.push({
       sound: entry.sound,
-      atEdited: masterToEdited(project, entry.at),
+      atEdited: offset + masterToEdited(project, entry.at),
       gainDb: entry.gain,
     });
   }
@@ -749,7 +1019,7 @@ async function mixSfx(project, dir, voiceFile, outFile) {
     if (!file) return;
     args.push("-i", fwd(file));
     const ms = Math.round(event.atEdited * 1000);
-    filters.push(`[${i + 1}:a]adelay=${ms}|${ms},volume=${event.gainDb != null ? `${event.gainDb}dB` : 0.8}[s${i}]`);
+    filters.push(`[${i + 1}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${ms}|${ms},volume=${event.gainDb != null ? `${event.gainDb}dB` : 0.8}[s${i}]`);
     labels.push(`[s${i}]`);
   });
 
@@ -758,6 +1028,8 @@ async function mixSfx(project, dir, voiceFile, outFile) {
     ...args,
     "-filter_complex", filters.join(";"),
     "-map", "[a]",
+    "-ar", "48000",
+    "-ac", "2",
     "-c:a", "pcm_s16le",
     fwd(outFile),
   ]);
@@ -781,6 +1053,8 @@ async function cleanVoice(project, dir, voiceFile, outFile) {
       `equalizer=f=3000:t=q:w=1.2:g=1.5,` +
       `volume=2dB,` +
       `alimiter=limit=0.9`,
+    "-ar", "48000",
+    "-ac", "2",
     "-c:a", "pcm_s16le",
     fwd(outFile),
   ]);
@@ -792,7 +1066,7 @@ async function buildFinalAudio(project, dir, voiceFile, outFile, { preview }) {
   const filters = [];
   const voiceLabel = "0:a";
 
-  const duration = round(editedDuration(project), 3);
+  const duration = round(totalDuration(project), 3);
   const hasMusic = Boolean(project.audio.music);
   if (hasMusic) {
     const music = resolveMember(dir, project.audio.music);
@@ -805,7 +1079,7 @@ async function buildFinalAudio(project, dir, voiceFile, outFile, { preview }) {
     const fade = Math.min(Number(project.audio.musicFade ?? 0.6), duration / 3);
     const gain = Number(project.audio.musicGainDb ?? -20);
     filters.push(
-      `[1:a]atrim=0:${duration},asetpts=PTS-STARTPTS,volume=${gain}dB,` +
+      `[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:${duration},asetpts=PTS-STARTPTS,volume=${gain}dB,` +
         `afade=t=in:st=0:d=${round(fade, 2)},` +
         `afade=t=out:st=${round(duration - fade, 2)}:d=${round(fade, 2)}[music]`,
     );
@@ -838,6 +1112,8 @@ async function buildFinalAudio(project, dir, voiceFile, outFile, { preview }) {
     "-filter_complex", filters.join(";"),
     "-map", "[a]",
     "-t", String(duration),
+    "-ar", "48000",
+    "-ac", "2",
     "-c:a", "pcm_s16le",
     fwd(outFile),
   ]);
@@ -850,6 +1126,8 @@ async function muxVideoAudio(videoFile, audioFile, outFile) {
     "-map", "0:v", "-map", "1:a",
     "-c:v", "copy",
     "-c:a", "aac", "-b:a", "192k",
+    "-ar", "48000",
+    "-ac", "2",
     "-movflags", "+faststart",
     "-shortest",
     fwd(outFile),
@@ -908,17 +1186,44 @@ async function renderFast({ project, dir, masterPath, info, outFile, size, fps, 
   return { fast: true, captions: assInfo };
 }
 
-export async function renderProject(dir, { preview = false, outro = false } = {}) {
-  const project = load(dir);
+export async function renderProject(dir, { preview = false, outro = false, from = null, to = null, outName = null } = {}) {
+  const original = load(dir);
   const paths = projectPaths(dir);
   fs.mkdirSync(paths.work, { recursive: true });
   fs.mkdirSync(paths.out, { recursive: true });
 
-  const masterPath = resolveMember(dir, project.master.video);
+  const masterPath = resolveMember(dir, original.master.video);
   if (!fs.existsSync(masterPath)) throw new Error(`Master source missing: ${masterPath}`);
 
   const info = await probe(masterPath);
-  if (!project.master.duration) project.master.duration = info.duration;
+  if (!original.master.duration) original.master.duration = info.duration;
+
+  let project = original;
+  let windowInfo = null;
+  const ranged = from != null || to != null;
+  if (ranged) {
+    const mainTotal = editedDuration(original);
+    const rawStart = from != null ? outputToMain(original, parseTime(from)) : 0;
+    const rawEnd = to != null ? outputToMain(original, parseTime(to)) : mainTotal;
+    const start = Math.max(0, Math.min(mainTotal, rawStart));
+    const end = Math.max(start + 0.05, Math.min(mainTotal, rawEnd));
+    const built = buildWindowProject(original, start, end);
+    project = built.project;
+    const hookOffset = extrasBefore(original);
+    windowInfo = {
+      from: round(hookOffset + start, 2),
+      to: round(hookOffset + end, 2),
+      mainFrom: round(start, 2),
+      mainTo: round(end, 2),
+      duration: round(built.duration, 2),
+    };
+  }
+
+  let transcript = null;
+  if (project.transcript) {
+    const transcriptFile = resolveMember(dir, project.transcript);
+    if (fs.existsSync(transcriptFile)) transcript = JSON.parse(fs.readFileSync(transcriptFile, "utf8"));
+  }
 
   const encoder = await pickEncoder();
   const quality = preview ? "preview" : "final";
@@ -930,7 +1235,7 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
     h: even(fullSize.h * factor),
   };
   const fps = project.format.fps;
-  const baseName = preview ? `${project.name}-preview` : project.name;
+  const baseName = outName ?? (preview ? `${project.name}-preview` : project.name);
   const finalFile = path.join(paths.out, `${baseName}.mp4`);
 
   const log = [];
@@ -939,9 +1244,11 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
     if (!process.env.CWMEDITOR_QUIET) process.stderr.write(`  ${label}\n`);
   };
 
-  const hasBroll = project.broll.length > 0;
+  const hasBroll = project.broll.length > 0 && editedBroll(project).length > 0;
   const hasImageOverlay = project.overlays.some((o) => IMAGE_OVERLAYS.has(o.kind));
   const hasZoom = project.overlays.some((o) => o.kind === "zoom");
+  const hasText = (project.overlays ?? []).some((o) => o.kind === "text");
+  const hasExtras = (project.extras ?? []).length > 0;
   const fastPath = !hasBroll && !hasImageOverlay && !hasZoom && info.hasAudio;
 
   let overlayCount = 0;
@@ -959,27 +1266,58 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
     step(`base video (${encoder})`);
     await buildBaseVideo(project, masterPath, info, baseFile, size, fps, vargs);
 
-    step("b-roll");
-    const spliced = path.join(paths.work, "spliced.mp4");
-    await spliceVideo(project, dir, baseFile, spliced, size, fps, vargs);
+    let current = baseFile;
+    if (hasBroll) {
+      step("b-roll");
+      const spliced = path.join(paths.work, "spliced.mp4");
+      await spliceVideo(project, dir, current, spliced, size, fps, vargs);
+      current = spliced;
+    }
 
-    const zoomed = path.join(paths.work, "zoomed.mp4");
-    step("zoom");
-    await applyZooms(project, dir, spliced, zoomed, size, fps, vargs);
+    if (hasZoom) {
+      step("zoom");
+      const zoomed = path.join(paths.work, "zoomed.mp4");
+      await applyZooms(project, dir, current, zoomed, size, fps, vargs);
+      current = zoomed;
+    }
 
-    step("overlays");
-    const overlaid = path.join(paths.work, "overlaid.mp4");
-    overlayCount = await applyOverlays(project, dir, zoomed, overlaid, size, fps, vargs, fullSize);
+    if (hasImageOverlay) {
+      step("overlays");
+      const overlaid = path.join(paths.work, "overlaid.mp4");
+      overlayCount = await applyOverlays(project, dir, current, overlaid, size, fps, vargs, fullSize);
+      current = overlaid;
+    }
 
-    step("captions");
-    const captioned = path.join(paths.work, "captioned.mp4");
-    captionInfo = await burnCaptions(project, dir, overlaid, captioned, size, vargs);
-    videoFile = captioned;
+    if (project.transcript || hasText) {
+      step("captions");
+      const captioned = path.join(paths.work, "captioned.mp4");
+      captionInfo = await burnCaptions(project, dir, current, captioned, size, vargs);
+      current = captioned;
+    }
+    videoFile = current;
+  }
+
+  if (hasExtras) {
+    step("extras");
+    const withExtras = path.join(paths.work, "with-extras.mp4");
+    await concatVideoExtras(
+      project,
+      dir,
+      videoFile,
+      withExtras,
+      size,
+      fps,
+      vargs,
+      masterPath,
+      info,
+      transcript,
+    );
+    videoFile = withExtras;
   }
 
   const voiceFile = path.join(paths.work, "voice.wav");
   step("voice");
-  await buildVoice(project, masterPath, info, voiceFile);
+  await buildVoiceWithExtras(dir, project, masterPath, info, voiceFile);
 
   const cleanFile = path.join(paths.work, "voice-clean.wav");
   step(project.audio.voiceClean ? "voice cleanup" : "voice copy");
@@ -987,7 +1325,7 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
 
   step("sfx");
   const voiced = path.join(paths.work, "voice-sfx.wav");
-  await mixSfx(project, dir, cleanFile, voiced);
+  await mixSfx(project, dir, cleanFile, voiced, { offset: extrasBefore(project) });
 
   step("audio mix");
   const audioFile = path.join(paths.work, "audio.wav");
@@ -997,7 +1335,7 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
   await muxVideoAudio(videoFile, audioFile, finalFile);
 
   let output = finalFile;
-  if (outro && !preview) {
+  if (outro && !preview && !ranged) {
     const appender =
       process.env.ADD_OUTRO_PS1 ??
       "D:\\Documents\\test\\agent area\\heygen\\data\\editing\\add-outro.ps1";
@@ -1018,6 +1356,9 @@ export async function renderProject(dir, { preview = false, outro = false } = {}
     fast: fastPath,
     duration: round(result.duration, 2),
     editedDuration: round(editedDuration(project), 2),
+    totalDuration: round(totalDuration(project), 2),
+    hookDuration: round(extrasBefore(project), 2),
+    range: windowInfo,
     size: `${size.w}x${size.h}`,
     theme: project.theme ?? "neon",
     overlays: overlayCount,

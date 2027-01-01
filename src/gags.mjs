@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { editedDuration, masterToEdited, resolveMember } from "./project.mjs";
+import { editedDuration, mainToOutput, masterToEdited, resolveMember } from "./project.mjs";
 import { addBubble, addSticker, addToast, addZoom } from "./ops.mjs";
 import { round } from "./util.mjs";
 
@@ -169,7 +169,7 @@ export function scan(dir, project, options = {}) {
     .filter((item) => item.at < total - 0.2)
     .map((item, index) => ({
       id: index + 1,
-      at: round(masterToEdited(project, item.at), 2),
+      at: round(mainToOutput(project, masterToEdited(project, item.at)), 2),
       kind: item.gag.kind,
       label:
         item.gag.kind === "sticker"
